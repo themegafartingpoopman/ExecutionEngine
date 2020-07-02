@@ -1,0 +1,94 @@
+name: Publish smolvm
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+
+      - name: Set up Python
+        run: uv python install 3.13
+
+      - name: Verify release ordering and core availability
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          data = tomllib.loads(Path("pyproject.toml").read_text())
+          version = data["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected_tag = f"v{version}"
+          if tag != expected_tag:
+              raise SystemExit(
+                  f"Release tag {tag!r} does not match pyproject version {version!r}. "
+                  f"Expected {expected_tag!r}."
+              )
+
+          # Find the smolvm-core dependency line. We no longer require the
+          # core version to match smolvm's own version: smolvm 0.0.10 may
+          # depend on smolvm-core 0.0.9, and that's intentional.
+          dependencies = data["project"]["dependencies"]
+          core_dep = next(
+              (d for d in dependencies if re.match(r"^smolvm-core(\s|[<>=!~]|$)", d)),
+              None,
+          )
+          if core_dep is None:
+              raise SystemExit(
+                  "pyproject.toml must declare a smolvm-core dependency before publishing smolvm."
+              )
+
+          # Extract a concrete version to verify against PyPI. Works for
+          # `smolvm-core==X.Y.Z`, `smolvm-core>=X.Y.Z,<0.1.0`, etc. — we
+          # check the first version string we find in the constraint.
+          version_match = re.search(r"(\d+\.\d+\.\d+(?:[a-zA-Z0-9.\-]*)?)", core_dep)
+          if version_match is None:
+              raise SystemExit(
+                  f"Could not extract a smolvm-core version from {core_dep!r}."
+              )
+          core_version = version_match.group(1)
+
+          url = f"https://pypi.org/pypi/smolvm-core/{core_version}/json"
+          try:
+              with urllib.request.urlopen(url) as response:
+                  if response.status != 200:
+                      raise SystemExit(
+                          f"Unexpected status {response.status} while checking {url}."
+                      )
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  raise SystemExit(
+                      f"smolvm-core {core_version} is not on PyPI yet. "
+                      f"Publish tag core-v{core_version} first."
+                  ) from exc
+              raise
+
+          print(
+              f"Release preflight OK: smolvm {version} depends on {core_dep!r}; "
+              f"smolvm-core {core_version} is available on PyPI."
+          )
+          PY
+
+      - name: Build package
+        run: uv build
+
+      - uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # release/v1
+        with:
+          skip-existing: true
